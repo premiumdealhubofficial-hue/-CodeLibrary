@@ -32,5 +32,13 @@ const contactLimiter = rateLimit({
   message: { error: 'Too many contact submissions, please try again later.' }
 });
 
-module.exports = { generalLimiter, loginLimiter, adminLoginLimiter, apiLimiter, contactLimiter };
+const whatsappTestLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many WhatsApp test messages sent. Please wait a few minutes and try again.' }
+});
+
+module.exports = { generalLimiter, loginLimiter, adminLoginLimiter, apiLimiter, contactLimiter, whatsappTestLimiter };
 

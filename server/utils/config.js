@@ -143,6 +143,21 @@ module.exports = {
   RESEND_API_KEY: sanitizeEnv(process.env.RESEND_API_KEY) || '',
   BREVO_API_KEY: sanitizeEnv(process.env.BREVO_API_KEY) || '',
   SENDGRID_API_KEY: sanitizeEnv(process.env.SENDGRID_API_KEY) || '',
+  // WhatsApp Cloud API (Meta Graph API) - secrets remain strictly in env vars
+  WHATSAPP_ACCESS_TOKEN: sanitizeEnv(process.env.WHATSAPP_ACCESS_TOKEN) || '',
+  WHATSAPP_PHONE_NUMBER_ID: sanitizeEnv(process.env.WHATSAPP_PHONE_NUMBER_ID) || '',
+  WHATSAPP_BUSINESS_ACCOUNT_ID: sanitizeEnv(process.env.WHATSAPP_BUSINESS_ACCOUNT_ID) || '',
+  WHATSAPP_APP_SECRET: sanitizeEnv(process.env.WHATSAPP_APP_SECRET) || '',
+  WHATSAPP_WEBHOOK_VERIFY_TOKEN: sanitizeEnv(process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN) || '',
+  WHATSAPP_API_VERSION: sanitizeEnv(process.env.WHATSAPP_API_VERSION) || 'v21.0',
+  WHATSAPP_ADMIN_PHONE: sanitizeEnv(process.env.WHATSAPP_ADMIN_PHONE) || '',
+  WHATSAPP_DEFAULT_COUNTRY_CODE: sanitizeEnv(process.env.WHATSAPP_DEFAULT_COUNTRY_CODE) || '91',
+  WHATSAPP_NOTIFICATIONS_ENABLED: sanitizeEnv(process.env.WHATSAPP_NOTIFICATIONS_ENABLED),
+  WHATSAPP_TEMPLATE_LANGUAGE: sanitizeEnv(process.env.WHATSAPP_TEMPLATE_LANGUAGE) || 'en',
+  WHATSAPP_TEMPLATE_ORDER_CONFIRM: sanitizeEnv(process.env.WHATSAPP_TEMPLATE_ORDER_CONFIRM) || 'codelibrary_order_confirmation',
+  WHATSAPP_TEMPLATE_EBOOK_DELIVERY: sanitizeEnv(process.env.WHATSAPP_TEMPLATE_EBOOK_DELIVERY) || 'codelibrary_ebook_delivery',
+  WHATSAPP_TEMPLATE_ADMIN_ORDER: sanitizeEnv(process.env.WHATSAPP_TEMPLATE_ADMIN_ORDER) || 'codelibrary_admin_new_order',
+  WHATSAPP_TEMPLATE_TEST: sanitizeEnv(process.env.WHATSAPP_TEMPLATE_TEST) || 'hello_world',
   BACKUP_DIR: resolveBackupDir(),
   BACKUP_RETENTION_COUNT: parseInt(process.env.BACKUP_RETENTION_COUNT, 10) || 30
 };

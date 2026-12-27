@@ -89,6 +89,7 @@
         <a href="#" data-section="coupons"><i class="fas fa-ticket-alt"></i> Discount Codes</a>
         <a href="#" data-section="contacts"><i class="fas fa-envelope"></i> Messages</a>
         <a href="#" data-section="audit"><i class="fas fa-history"></i> Audit Log</a>
+        <a href="#" data-section="whatsapp"><i class="fab fa-whatsapp"></i> WhatsApp API</a>
         <a href="#" data-section="settings"><i class="fas fa-cog"></i> Settings & 2FA</a>
       </nav>
       <div class="sidebar-footer">
@@ -410,6 +411,247 @@
               </thead>
               <tbody></tbody>
             </table>
+          </div>
+        </section>
+
+        <!-- WhatsApp Cloud API Section -->
+        <section id="section-whatsapp" class="content-section" style="display:none">
+          <div class="section-header">
+            <div>
+              <h2><i class="fab fa-whatsapp" style="color: #25D366;"></i> WhatsApp Cloud API</h2>
+              <p class="section-desc">Configure Meta WhatsApp Business notifications, templates, test messages, and monitor delivery logs.</p>
+            </div>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-wa-refresh-all">
+              <i class="fas fa-sync-alt"></i> Refresh
+            </button>
+          </div>
+
+          <!-- Delivery Stats Cards -->
+          <div class="stats-grid" style="margin-bottom: 1.5rem;">
+            <div class="stat-card">
+              <div class="stat-icon" style="background: rgba(37, 211, 102, 0.15); color: #25D366;"><i class="fas fa-plug"></i></div>
+              <div class="stat-info">
+                <h3>API Status</h3>
+                <p id="wa-stat-status" style="font-size: 1rem;">Checking...</p>
+              </div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-icon" style="background: rgba(59, 130, 246, 0.15); color: #3b82f6;"><i class="fas fa-paper-plane"></i></div>
+              <div class="stat-info">
+                <h3>Sent</h3>
+                <p id="wa-stat-sent">0</p>
+              </div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-icon" style="background: rgba(16, 185, 129, 0.15); color: #10b981;"><i class="fas fa-check-double"></i></div>
+              <div class="stat-info">
+                <h3>Delivered / Read</h3>
+                <p id="wa-stat-delivered">0</p>
+              </div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-icon" style="background: rgba(239, 68, 68, 0.15); color: #ef4444;"><i class="fas fa-exclamation-triangle"></i></div>
+              <div class="stat-info">
+                <h3>Failed</h3>
+                <p id="wa-stat-failed">0</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Secure Backend Environment Status -->
+          <div class="card" style="margin-bottom: 1.5rem;">
+            <h3 style="margin-bottom: 0.5rem;"><i class="fas fa-key" style="color: var(--admin-warning);"></i> Access Token &amp; Secret Configuration (Backend Environment)</h3>
+            <p style="color: var(--admin-text-secondary); font-size: 0.85rem; margin-bottom: 1rem;">
+              For security, all access tokens and webhook secrets are stored strictly in backend environment variables (Render / <code>.env</code>) and are never saved in the database or exposed to browsers.
+            </p>
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.75rem;">
+              <div style="padding: 0.75rem; border: 1px solid var(--admin-border); border-radius: 8px; display: flex; justify-content: space-between; align-items: center;">
+                <span class="code-tag">WHATSAPP_ACCESS_TOKEN</span>
+                <span id="wa-env-token-badge" class="badge warning">Checking...</span>
+              </div>
+              <div style="padding: 0.75rem; border: 1px solid var(--admin-border); border-radius: 8px; display: flex; justify-content: space-between; align-items: center;">
+                <span class="code-tag">WHATSAPP_APP_SECRET</span>
+                <span id="wa-env-appsecret-badge" class="badge warning">Checking...</span>
+              </div>
+              <div style="padding: 0.75rem; border: 1px solid var(--admin-border); border-radius: 8px; display: flex; justify-content: space-between; align-items: center;">
+                <span class="code-tag">WHATSAPP_WEBHOOK_VERIFY_TOKEN</span>
+                <span id="wa-env-verify-badge" class="badge warning">Checking...</span>
+              </div>
+              <div style="padding: 0.75rem; border: 1px solid var(--admin-border); border-radius: 8px; display: flex; justify-content: space-between; align-items: center;">
+                <span class="code-tag">RAZORPAY_WEBHOOK_SECRET</span>
+                <span id="wa-env-rzp-badge" class="badge warning">Checking...</span>
+              </div>
+            </div>
+            <p style="color: var(--admin-text-secondary); font-size: 0.82rem; margin-top: 0.85rem;">
+              Meta Webhook Callback URL: <span class="code-tag" id="wa-webhook-url">/api/whatsapp/webhook</span>
+            </p>
+          </div>
+
+          <div class="settings-grid" style="margin-bottom: 1.5rem;">
+            <!-- WhatsApp Business Settings Form -->
+            <div class="card">
+              <h3 style="margin-bottom: 1rem;"><i class="fas fa-sliders-h"></i> WhatsApp Configuration</h3>
+              <div id="wa-settings-alert" style="display: none; padding: 0.7rem 0.9rem; border-radius: 6px; margin-bottom: 1rem; font-size: 0.88rem;"></div>
+
+              <form id="wa-settings-form">
+                <div class="form-group">
+                  <label for="wa-phone-number-id">WhatsApp Business Phone Number ID <small id="wa-phone-id-source" class="text-secondary"></small></label>
+                  <input type="text" id="wa-phone-number-id" class="form-control" placeholder="e.g. 123456789012345" inputmode="numeric" pattern="[0-9]*">
+                </div>
+
+                <div class="form-group">
+                  <label for="wa-business-account-id">Business Account (WABA) ID (Optional)</label>
+                  <input type="text" id="wa-business-account-id" class="form-control" placeholder="e.g. 987654321098765" inputmode="numeric" pattern="[0-9]*">
+                </div>
+
+                <div class="form-row" style="display: grid; grid-template-columns: 2fr 1fr; gap: 0.75rem;">
+                  <div class="form-group">
+                    <label for="wa-admin-phone">Admin Notification Number</label>
+                    <input type="text" id="wa-admin-phone" class="form-control" placeholder="917808202338">
+                  </div>
+                  <div class="form-group">
+                    <label for="wa-country-code">Country Code</label>
+                    <input type="text" id="wa-country-code" class="form-control" placeholder="91" maxlength="4">
+                  </div>
+                </div>
+
+                <h4 style="font-size: 0.92rem; margin: 0.75rem 0 0.6rem; border-bottom: 1px solid var(--admin-border); padding-bottom: 0.35rem;">Notification Toggles</h4>
+
+                <div class="form-group checkbox-group" style="display: flex; align-items: center; gap: 0.55rem; margin-bottom: 0.6rem;">
+                  <input type="checkbox" id="wa-notifications-enabled" style="width: auto; margin: 0;">
+                  <label for="wa-notifications-enabled" style="margin: 0; font-weight: 600; cursor: pointer;">Enable Automated WhatsApp Notifications (Master Switch)</label>
+                </div>
+                <div class="form-group checkbox-group" style="display: flex; align-items: center; gap: 0.55rem; margin-bottom: 0.5rem;">
+                  <input type="checkbox" id="wa-customer-confirm-enabled" style="width: auto; margin: 0;">
+                  <label for="wa-customer-confirm-enabled" style="margin: 0; cursor: pointer;">Customer Order Confirmation (after verified payment)</label>
+                </div>
+                <div class="form-group checkbox-group" style="display: flex; align-items: center; gap: 0.55rem; margin-bottom: 0.5rem;">
+                  <input type="checkbox" id="wa-ebook-delivery-enabled" style="width: auto; margin: 0;">
+                  <label for="wa-ebook-delivery-enabled" style="margin: 0; cursor: pointer;">Customer eBook Delivery Link</label>
+                </div>
+                <div class="form-group checkbox-group" style="display: flex; align-items: center; gap: 0.55rem; margin-bottom: 1rem;">
+                  <input type="checkbox" id="wa-admin-notify-enabled" style="width: auto; margin: 0;">
+                  <label for="wa-admin-notify-enabled" style="margin: 0; cursor: pointer;">Administrator New-Order Alert</label>
+                </div>
+
+                <h4 style="font-size: 0.92rem; margin: 0.75rem 0 0.6rem; border-bottom: 1px solid var(--admin-border); padding-bottom: 0.35rem;">Approved Meta Template Names</h4>
+
+                <div class="form-row" style="display: grid; grid-template-columns: 1fr 2fr; gap: 0.75rem;">
+                  <div class="form-group">
+                    <label for="wa-template-language">Language</label>
+                    <input type="text" id="wa-template-language" class="form-control" placeholder="en">
+                  </div>
+                  <div class="form-group">
+                    <label for="wa-template-test">Test Template</label>
+                    <input type="text" id="wa-template-test" class="form-control" placeholder="hello_world">
+                  </div>
+                </div>
+                <div class="form-group">
+                  <label for="wa-template-order-confirm">Order Confirmation Template (4 body vars)</label>
+                  <input type="text" id="wa-template-order-confirm" class="form-control" placeholder="codelibrary_order_confirmation">
+                </div>
+                <div class="form-group">
+                  <label for="wa-template-ebook-delivery">eBook Delivery Template (3 body vars)</label>
+                  <input type="text" id="wa-template-ebook-delivery" class="form-control" placeholder="codelibrary_ebook_delivery">
+                </div>
+                <div class="form-group">
+                  <label for="wa-template-admin-order">Admin Alert Template (5 body vars)</label>
+                  <input type="text" id="wa-template-admin-order" class="form-control" placeholder="codelibrary_admin_new_order">
+                </div>
+
+                <button type="submit" class="btn btn-primary btn-block" id="btn-wa-save-settings">
+                  <i class="fas fa-save"></i> Save WhatsApp Settings
+                </button>
+              </form>
+            </div>
+
+            <!-- Send Test Message Card -->
+            <div class="card">
+              <h3 style="margin-bottom: 0.5rem;"><i class="fas fa-vial" style="color: #25D366;"></i> Send Test Message</h3>
+              <p style="color: var(--admin-text-secondary); font-size: 0.85rem; margin-bottom: 1rem;">
+                Verify your Phone Number ID, Access Token, and template setup. Works even when the master notification switch is paused.
+              </p>
+              <div id="wa-test-result" style="display: none; padding: 0.7rem 0.9rem; border-radius: 6px; margin-bottom: 1rem; font-size: 0.85rem;"></div>
+
+              <form id="wa-test-form">
+                <div class="form-group">
+                  <label for="wa-test-phone">Recipient WhatsApp Number *</label>
+                  <input type="text" id="wa-test-phone" class="form-control" placeholder="e.g. 919876543210" required>
+                </div>
+                <div class="form-group">
+                  <label for="wa-test-mode">Message Mode</label>
+                  <select id="wa-test-mode" class="form-control">
+                    <option value="template">Approved Template (works anytime)</option>
+                    <option value="text">Plain Text (requires 24h customer window)</option>
+                  </select>
+                </div>
+                <div id="wa-test-template-wrap">
+                  <div class="form-group">
+                    <label for="wa-test-template-name">Template Name</label>
+                    <input type="text" id="wa-test-template-name" class="form-control" placeholder="hello_world">
+                  </div>
+                  <div class="form-group">
+                    <label for="wa-test-template-lang">Template Language Code</label>
+                    <input type="text" id="wa-test-template-lang" class="form-control" placeholder="en_US">
+                  </div>
+                </div>
+                <div id="wa-test-text-wrap" style="display:none;">
+                  <div class="form-group">
+                    <label for="wa-test-message">Test Text Body</label>
+                    <textarea id="wa-test-message" class="form-control" rows="3" placeholder="CodeLibrary WhatsApp Cloud API test message."></textarea>
+                  </div>
+                </div>
+                <button type="submit" class="btn btn-success btn-block" id="btn-wa-send-test">
+                  <i class="fab fa-whatsapp"></i> Send Test Message
+                </button>
+              </form>
+            </div>
+          </div>
+
+          <!-- Message Delivery Logs -->
+          <div class="card">
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 1rem;">
+              <h3 style="margin: 0;"><i class="fas fa-clipboard-list"></i> Message Delivery Logs</h3>
+              <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
+                <select id="wa-logs-filter-status" class="form-control" style="width: auto; padding: 0.4rem 0.65rem;">
+                  <option value="">All Statuses</option>
+                  <option value="sent">Sent</option>
+                  <option value="delivered">Delivered</option>
+                  <option value="read">Read</option>
+                  <option value="failed">Failed</option>
+                  <option value="skipped">Skipped</option>
+                  <option value="pending">Pending</option>
+                </select>
+                <select id="wa-logs-filter-type" class="form-control" style="width: auto; padding: 0.4rem 0.65rem;">
+                  <option value="">All Types</option>
+                  <option value="order_confirmation">Order Confirmation</option>
+                  <option value="ebook_delivery">eBook Delivery</option>
+                  <option value="admin_new_order">Admin Alert</option>
+                  <option value="test_message">Test Message</option>
+                </select>
+                <button type="button" class="btn btn-outline btn-sm" id="btn-wa-reload-logs">
+                  <i class="fas fa-sync-alt"></i> Reload
+                </button>
+              </div>
+            </div>
+            <div class="table-responsive">
+              <table class="data-table" id="wa-logs-table">
+                <thead>
+                  <tr>
+                    <th>Date &amp; Time</th>
+                    <th>Order</th>
+                    <th>Recipient</th>
+                    <th>Type</th>
+                    <th>Template</th>
+                    <th>Status</th>
+                    <th>Attempts</th>
+                    <th>Details / Error</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
           </div>
         </section>
 
@@ -900,6 +1142,6 @@
   <!-- Toast Notification Container -->
   <div id="toast-container"></div>
 
-  <script src="/js/admin.js?v=5.2.0"></script>
+  <script src="/js/admin.js?v=5.3.0"></script>
 </body>
 </html>

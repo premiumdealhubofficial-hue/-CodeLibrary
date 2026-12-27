@@ -37,12 +37,14 @@ app.get(['/health', '/api/health'], (req, res) => {
   });
 });
 
-// Webhook requires raw body for signature verification
+// Webhooks require raw body for cryptographic signature verification
 app.use('/api/payment/webhook', express.raw({ type: 'application/json' }));
+app.use('/api/whatsapp/webhook', express.raw({ type: 'application/json' }));
 
 // Apply parsers to all other routes
 app.use((req, res, next) => {
-  if (req.originalUrl === '/api/payment/webhook') {
+  const pathOnly = (req.originalUrl || req.url || '').split('?')[0];
+  if (pathOnly === '/api/payment/webhook' || pathOnly === '/api/whatsapp/webhook') {
     return next();
   }
   express.json({ limit: '10mb' })(req, res, (err) => {
@@ -80,6 +82,7 @@ app.use('/api/library', require('./routes/download'));
 app.use('/api/orders', require('./routes/orders'));
 app.use('/api/contact', require('./routes/contact'));
 app.use('/api/settings', require('./routes/settings'));
+app.use('/api/whatsapp', require('./routes/whatsapp'));
 app.use('/api/admin', require('./routes/admin'));
 
 // Public API routes for bundles, reviews, categories (mounted separately)

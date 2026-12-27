@@ -6,6 +6,8 @@ const jwt = require('jsonwebtoken');
 const { v4: uuidv4 } = require('uuid');
 const { getDb } = require('../db/schema');
 const config = require('../utils/config');
+const { resolveOrderProducts } = require('../utils/orderFulfillment');
+const { sendOrderPaidNotifications, redactSecrets } = require('../utils/whatsapp');
 
 // Helper to check logged-in customer session
 function getAuthenticatedUserFromCookie(req) {
@@ -209,7 +211,7 @@ function getEffectiveRazorpayConfig(db) {
   return {
     keyId: envKey || null,
     keySecret: envSecret || null,
-    webhookSecret: config.RAZORPAY_WEBHOOK_SECRET || null,
+    webhookSecret: dbWebhookSecret || config.RAZORPAY_WEBHOOK_SECRET || null,
     mode: envMode,
     source: 'environment',
     isConfigured: isEnvConfigured
@@ -558,6 +560,7 @@ router.post('/verify', async (req, res) => {
   }
 
   // 6. Update Order to Paid (Strict transaction: idempotent, prevents duplicate coupon usage and conflicting payment IDs)
+  let justTransitionedToPaid = false;
   try {
     db.exec('BEGIN IMMEDIATE;');
     try {
@@ -575,20 +578,23 @@ router.post('/verify', async (req, res) => {
         // Already paid with identical payment ID - idempotent replay
         db.exec('COMMIT;');
       } else {
-        db.prepare(`
+        const updRes = db.prepare(`
           UPDATE orders 
           SET status = 'paid', razorpay_payment_id = ?, razorpay_signature = ?, updated_at = CURRENT_TIMESTAMP 
           WHERE id = ? AND status != 'paid'
         `).run(cleanRzpPaymentId, cleanRzpSignature, order.id);
 
-        // Record coupon usage strictly once inside transaction
-        if (order.coupon_code) {
-          const coupon = db.prepare('SELECT id FROM coupons WHERE code = ?').get(order.coupon_code);
-          if (coupon) {
-            db.prepare('UPDATE coupons SET used_count = used_count + 1 WHERE id = ?').run(coupon.id);
-            db.prepare('INSERT OR IGNORE INTO coupon_usages (id, coupon_id, customer_id, order_id, discount_amount) VALUES (?, ?, ?, ?, ?)').run(
-              uuidv4(), coupon.id, order.customer_id || 'guest', order.id, order.discount_amount || 0
-            );
+        if (updRes.changes > 0) {
+          justTransitionedToPaid = true;
+          // Record coupon usage strictly once inside transaction
+          if (order.coupon_code) {
+            const coupon = db.prepare('SELECT id FROM coupons WHERE code = ?').get(order.coupon_code);
+            if (coupon) {
+              db.prepare('UPDATE coupons SET used_count = used_count + 1 WHERE id = ?').run(coupon.id);
+              db.prepare('INSERT OR IGNORE INTO coupon_usages (id, coupon_id, customer_id, order_id, discount_amount) VALUES (?, ?, ?, ?, ?)').run(
+                uuidv4(), coupon.id, order.customer_id || 'guest', order.id, order.discount_amount || 0
+              );
+            }
           }
         }
         db.exec('COMMIT;');
@@ -613,105 +619,25 @@ router.post('/verify', async (req, res) => {
     db.prepare('UPDATE orders SET customer_id = ? WHERE id = ?').run(loggedInUser.id, order.id);
   }
 
-  // Resolve purchased items and grant download access
-  let purchasedProducts = [];
-  let rawItems = [];
-  try {
-    rawItems = order.items_json ? JSON.parse(order.items_json) : [];
-  } catch (e) {
-    rawItems = [];
-  }
+  // Resolve purchased items and grant download access idempotently
+  const purchasedProducts = resolveOrderProducts(db, order, {
+    grantAccess: true,
+    customerId: effectiveCustomerId
+  });
 
-  if (order.order_type === 'book') {
-    const book = db.prepare('SELECT id, title, slug, category, price, cover_image, google_drive_url FROM books WHERE id = ? OR slug = ?').get(order.product_id, order.product_id);
-    if (book) {
-      db.prepare('INSERT OR IGNORE INTO download_access (id, customer_id, book_id, order_id) VALUES (?, ?, ?, ?)').run(
-        uuidv4(), effectiveCustomerId, book.id, order.id
-      );
-      purchasedProducts.push({
-        id: book.id,
-        title: book.title,
-        slug: book.slug,
-        category: book.category,
-        price: book.price,
-        cover_image: book.cover_image,
-        google_drive_url: book.google_drive_url || null,
-        type: 'book',
-        download_url: `/api/orders/${order.id}/download/${book.id}?token=${order.download_token}`
+  // Trigger WhatsApp order confirmation, eBook delivery link, and admin notification
+  // strictly AFTER server-verified payment is committed. Non-blocking so checkout is never disrupted.
+  // DB-level idempotency keys prevent duplicate sends across /verify and /webhook.
+  if (justTransitionedToPaid) {
+    const paidOrderSnapshot = db.prepare('SELECT * FROM orders WHERE id = ?').get(order.id);
+    if (paidOrderSnapshot && paidOrderSnapshot.status === 'paid') {
+      setImmediate(() => {
+        sendOrderPaidNotifications(db, paidOrderSnapshot, purchasedProducts, {
+          trigger: 'payment_verify'
+        }).catch(err => {
+          console.error(`[WhatsApp] Post-verify dispatch error for order ${order.id}:`, redactSecrets(err.message));
+        });
       });
-    }
-  } else if (order.order_type === 'bundle') {
-    const bundle = db.prepare("SELECT id, title, slug, price, books FROM bundles WHERE (id = ? OR slug = ? OR ? = 'bundle')").get(order.product_id, order.product_id, order.product_id);
-    if (bundle) {
-      const bookIds = JSON.parse(bundle.books || '[]');
-      const stmt = db.prepare('INSERT OR IGNORE INTO download_access (id, customer_id, book_id, order_id) VALUES (?, ?, ?, ?)');
-      for (const bid of bookIds) {
-        const book = db.prepare('SELECT id, title, slug, category, price, cover_image, google_drive_url FROM books WHERE id = ? OR slug = ?').get(bid, bid);
-        if (book) {
-          stmt.run(uuidv4(), effectiveCustomerId, book.id, order.id);
-          purchasedProducts.push({
-            id: book.id,
-            title: book.title,
-            slug: book.slug,
-            category: book.category,
-            price: book.price,
-            cover_image: book.cover_image,
-            google_drive_url: book.google_drive_url || null,
-            type: 'book',
-            download_url: `/api/orders/${order.id}/download/${book.id}?token=${order.download_token}`
-          });
-        }
-      }
-    }
-  } else if (rawItems.length > 0) {
-    // Process items stored in cart order
-    for (const item of rawItems) {
-      if (item.type === 'bundle') {
-        const bundle = db.prepare("SELECT id, title, slug, price, books FROM bundles WHERE (id = ? OR slug = ? OR ? = 'bundle')").get(item.id, item.id, item.id);
-        if (bundle) {
-          const bookIds = JSON.parse(bundle.books || '[]');
-          const stmt = db.prepare('INSERT OR IGNORE INTO download_access (id, customer_id, book_id, order_id) VALUES (?, ?, ?, ?)');
-          for (const bid of bookIds) {
-            const book = db.prepare('SELECT id, title, slug, category, price, cover_image, google_drive_url FROM books WHERE id = ? OR slug = ?').get(bid, bid);
-            if (book) {
-              stmt.run(uuidv4(), effectiveCustomerId, book.id, order.id);
-              if (!purchasedProducts.some(p => p.id === book.id)) {
-                purchasedProducts.push({
-                  id: book.id,
-                  title: book.title,
-                  slug: book.slug,
-                  category: book.category,
-                  price: book.price,
-                  cover_image: book.cover_image,
-                  google_drive_url: book.google_drive_url || null,
-                  type: 'book',
-                  download_url: `/api/orders/${order.id}/download/${book.id}?token=${order.download_token}`
-                });
-              }
-            }
-          }
-        }
-      } else {
-        const book = db.prepare('SELECT id, title, slug, category, price, cover_image, google_drive_url FROM books WHERE id = ? OR slug = ?').get(item.id, item.id || item.slug);
-        if (book) {
-          db.prepare('INSERT OR IGNORE INTO download_access (id, customer_id, book_id, order_id) VALUES (?, ?, ?, ?)').run(
-            uuidv4(), effectiveCustomerId, book.id, order.id
-          );
-          if (!purchasedProducts.some(p => p.id === book.id)) {
-            purchasedProducts.push({
-              id: book.id,
-              title: book.title,
-              slug: book.slug,
-              category: book.category,
-              price: book.price,
-              cover_image: book.cover_image,
-              google_drive_url: book.google_drive_url || null,
-              type: 'book',
-              download_url: `/api/orders/${order.id}/download/${book.id}?token=${order.download_token}`
-            });
-          }
-        }
-      }
     }
   }
 
@@ -733,71 +659,143 @@ router.post('/verify', async (req, res) => {
   });
 });
 
-// Razorpay Webhook
+// Razorpay Webhook (Strictly signature-verified, fail-closed, transactional, idempotent)
 router.post('/webhook', (req, res) => {
+  const db = getDb();
+  const rzpConfig = getEffectiveRazorpayConfig(db);
+  const webhookSecret = (rzpConfig.webhookSecret || '').trim();
+  const isProd = config.NODE_ENV === 'production';
+  const isTestEnv = (process.env.NODE_ENV === 'test' || config.NODE_ENV === 'test') && !isProd;
+
+  // Fail closed: require configured webhook secret (no silent bypass)
+  const effectiveSecret = (webhookSecret && !webhookSecret.includes('your_webhook') && !webhookSecret.includes('placeholder'))
+    ? webhookSecret
+    : (isTestEnv && process.env.TEST_RAZORPAY_WEBHOOK_SECRET ? process.env.TEST_RAZORPAY_WEBHOOK_SECRET.trim() : '');
+
+  if (!effectiveSecret) {
+    console.error('[Razorpay Webhook] Rejected: RAZORPAY_WEBHOOK_SECRET is not configured on server');
+    return res.status(500).json({ error: 'Webhook secret is not configured' });
+  }
+
   const signature = req.headers['x-razorpay-signature'];
-  if (config.RAZORPAY_WEBHOOK_SECRET && !config.RAZORPAY_WEBHOOK_SECRET.includes('your_webhook')) {
-    const hmac = crypto.createHmac('sha256', config.RAZORPAY_WEBHOOK_SECRET);
-    hmac.update(req.body);
-    if (hmac.digest('hex') !== signature) {
-      return res.status(400).send('Invalid webhook signature');
-    }
+  if (!signature || typeof signature !== 'string' || !signature.trim()) {
+    console.error('[Razorpay Webhook] Rejected: missing x-razorpay-signature header');
+    return res.status(400).json({ error: 'Missing webhook signature' });
+  }
+
+  const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(String(req.body || ''), 'utf-8');
+  const expectedSignature = crypto.createHmac('sha256', effectiveSecret).update(rawBody).digest('hex');
+  const sigBuf = Buffer.from(signature.trim(), 'utf-8');
+  const expBuf = Buffer.from(expectedSignature, 'utf-8');
+
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    console.error('[Razorpay Webhook] Rejected: invalid webhook signature');
+    return res.status(400).json({ error: 'Invalid webhook signature' });
   }
 
   try {
-    const event = JSON.parse(req.body.toString());
-    const db = getDb();
+    const event = JSON.parse(rawBody.toString('utf-8'));
+    if (!event || !event.event) {
+      return res.status(400).json({ error: 'Invalid webhook event payload' });
+    }
 
     if (event.event === 'payment.captured') {
-      const paymentEntity = event.payload.payment.entity;
-      const rzp_order_id = paymentEntity.order_id;
-      const rzp_payment_id = paymentEntity.id;
-      
-      const order = db.prepare('SELECT id, customer_id, order_type, product_id, coupon_code, discount_amount, items_json FROM orders WHERE razorpay_order_id = ?').get(rzp_order_id);
-      if (order && order.status !== 'paid') {
-        db.prepare('UPDATE orders SET status = "paid", razorpay_payment_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-          .run(rzp_payment_id, order.id);
-        
-        if (order.coupon_code) {
-          const coupon = db.prepare('SELECT id FROM coupons WHERE code = ?').get(order.coupon_code);
-          if (coupon) {
-            db.prepare('UPDATE coupons SET used_count = used_count + 1 WHERE id = ?').run(coupon.id);
-            db.prepare('INSERT OR IGNORE INTO coupon_usages (id, coupon_id, customer_id, order_id, discount_amount) VALUES (?, ?, ?, ?, ?)').run(
-              uuidv4(), coupon.id, order.customer_id || 'guest', order.id, order.discount_amount || 0
-            );
-          }
-        }
-        
-        if (order.order_type === 'book') {
-          const book = db.prepare('SELECT id FROM books WHERE id = ? OR slug = ?').get(order.product_id, order.product_id);
-          if (book) {
-            db.prepare('INSERT OR IGNORE INTO download_access (id, customer_id, book_id, order_id) VALUES (?, ?, ?, ?)')
-              .run(uuidv4(), order.customer_id || 'guest', book.id, order.id);
-          }
-        } else if (order.order_type === 'bundle') {
-          const bundle = db.prepare("SELECT books FROM bundles WHERE (id = ? OR slug = ? OR ? = 'bundle') AND is_active = 1").get(order.product_id, order.product_id, order.product_id);
-          if (bundle) {
-            const bookIds = JSON.parse(bundle.books || '[]');
-            const stmt = db.prepare('INSERT OR IGNORE INTO download_access (id, customer_id, book_id, order_id) VALUES (?, ?, ?, ?)');
-            for (const bid of bookIds) {
-              const book = db.prepare('SELECT id FROM books WHERE id = ? OR slug = ?').get(bid, bid);
-              if (book) {
-                stmt.run(uuidv4(), order.customer_id || 'guest', book.id, order.id);
+      const paymentEntity = event.payload && event.payload.payment && event.payload.payment.entity;
+      if (!paymentEntity || !paymentEntity.order_id || !paymentEntity.id) {
+        return res.status(400).json({ error: 'Missing payment entity details' });
+      }
+
+      const rzp_order_id = String(paymentEntity.order_id).trim();
+      const rzp_payment_id = String(paymentEntity.id).trim();
+
+      const order = db.prepare('SELECT * FROM orders WHERE razorpay_order_id = ?').get(rzp_order_id);
+      if (!order) {
+        // Acknowledge unknown orders so Razorpay stops retrying non-existent references
+        return res.json({ status: 'ignored', reason: 'order_not_found' });
+      }
+
+      // Strictly verify captured status, exact order_id, exact amount, and INR currency
+      const check = validateGatewayPayment(paymentEntity, order, rzp_order_id);
+      if (!check.valid) {
+        console.error(`[Razorpay Webhook] Validation failed for order ${order.id}: ${check.error}`);
+        return res.status(400).json({ error: check.error });
+      }
+
+      let justTransitionedToPaid = false;
+      try {
+        db.exec('BEGIN IMMEDIATE;');
+        try {
+          const freshOrder = db.prepare('SELECT status, razorpay_payment_id FROM orders WHERE id = ?').get(order.id);
+          if (freshOrder.status === 'paid') {
+            if (freshOrder.razorpay_payment_id && freshOrder.razorpay_payment_id !== rzp_payment_id) {
+              const conflictErr = new Error('Order already paid with a different payment ID');
+              conflictErr.statusCode = 409;
+              throw conflictErr;
+            }
+            db.exec('COMMIT;');
+          } else {
+            const upd = db.prepare(`
+              UPDATE orders
+              SET status = 'paid', razorpay_payment_id = ?, updated_at = CURRENT_TIMESTAMP
+              WHERE id = ? AND status != 'paid'
+            `).run(rzp_payment_id, order.id);
+
+            if (upd.changes > 0) {
+              justTransitionedToPaid = true;
+              if (order.coupon_code) {
+                const coupon = db.prepare('SELECT id FROM coupons WHERE code = ?').get(order.coupon_code);
+                if (coupon) {
+                  db.prepare('UPDATE coupons SET used_count = used_count + 1 WHERE id = ?').run(coupon.id);
+                  db.prepare('INSERT OR IGNORE INTO coupon_usages (id, coupon_id, customer_id, order_id, discount_amount) VALUES (?, ?, ?, ?, ?)').run(
+                    uuidv4(), coupon.id, order.customer_id || 'guest', order.id, order.discount_amount || 0
+                  );
+                }
               }
             }
+            db.exec('COMMIT;');
           }
+        } catch (innerErr) {
+          try { db.exec('ROLLBACK;'); } catch (rbErr) {}
+          throw innerErr;
         }
+      } catch (txErr) {
+        if (txErr.statusCode === 409) {
+          console.error(`[Razorpay Webhook] Conflict for order ${order.id}: ${txErr.message}`);
+          return res.status(409).json({ error: txErr.message });
+        }
+        throw txErr;
+      }
+
+      // Grant download access idempotently for book, bundle, and cart orders
+      const purchasedProducts = resolveOrderProducts(db, order, {
+        grantAccess: true,
+        customerId: order.customer_id || 'guest'
+      });
+
+      // Dispatch WhatsApp notifications asynchronously (idempotency prevents duplicates with /verify)
+      const paidOrderSnapshot = db.prepare('SELECT * FROM orders WHERE id = ?').get(order.id);
+      if (paidOrderSnapshot && paidOrderSnapshot.status === 'paid' && justTransitionedToPaid) {
+        setImmediate(() => {
+          sendOrderPaidNotifications(db, paidOrderSnapshot, purchasedProducts, {
+            trigger: 'razorpay_webhook'
+          }).catch(err => {
+            console.error(`[WhatsApp] Webhook dispatch error for order ${order.id}:`, redactSecrets(err.message));
+          });
+        });
       }
     } else if (event.event === 'payment.failed') {
-      const paymentEntity = event.payload.payment.entity;
-      const rzp_order_id = paymentEntity.order_id;
-      db.prepare('UPDATE orders SET status = "failed", updated_at = CURRENT_TIMESTAMP WHERE razorpay_order_id = ?').run(rzp_order_id);
+      const paymentEntity = event.payload && event.payload.payment && event.payload.payment.entity;
+      if (paymentEntity && paymentEntity.order_id) {
+        const rzp_order_id = String(paymentEntity.order_id).trim();
+        // Never overwrite an already-paid order with a delayed failure webhook
+        db.prepare("UPDATE orders SET status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE razorpay_order_id = ? AND status = 'pending'").run(rzp_order_id);
+      }
     }
-    
-    res.json({ status: 'ok' });
+
+    return res.json({ status: 'ok' });
   } catch (err) {
-    console.error('Webhook error:', err);
-    res.status(500).json({ error: 'Webhook processing error' });
+    console.error('[Razorpay Webhook] Processing error:', redactSecrets(err.message));
+    return res.status(500).json({ error: 'Webhook processing error' });
   }
 });
 

@@ -191,6 +191,27 @@ function getDb() {
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
 
+    CREATE TABLE IF NOT EXISTS whatsapp_message_logs (
+      id TEXT PRIMARY KEY,
+      idempotency_key TEXT UNIQUE NOT NULL,
+      order_id TEXT,
+      recipient_phone TEXT NOT NULL,
+      recipient_type TEXT NOT NULL,
+      message_type TEXT NOT NULL,
+      template_name TEXT,
+      language_code TEXT,
+      wa_message_id TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 3,
+      error_code TEXT,
+      error_message TEXT,
+      metadata_json TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      sent_at DATETIME
+    );
+
     CREATE INDEX IF NOT EXISTS idx_books_slug ON books(slug);
     CREATE INDEX IF NOT EXISTS idx_books_category ON books(category);
     CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
@@ -199,6 +220,10 @@ function getDb() {
     CREATE INDEX IF NOT EXISTS idx_coupon_usages_coupon ON coupon_usages(coupon_id);
     CREATE INDEX IF NOT EXISTS idx_coupon_usages_customer ON coupon_usages(customer_id);
     CREATE INDEX IF NOT EXISTS idx_admin_email_otps_email ON admin_email_otps(email);
+    CREATE INDEX IF NOT EXISTS idx_wa_logs_order_id ON whatsapp_message_logs(order_id);
+    CREATE INDEX IF NOT EXISTS idx_wa_logs_wa_message_id ON whatsapp_message_logs(wa_message_id);
+    CREATE INDEX IF NOT EXISTS idx_wa_logs_status ON whatsapp_message_logs(status);
+    CREATE INDEX IF NOT EXISTS idx_wa_logs_created_at ON whatsapp_message_logs(created_at);
   `);
 
   // Default Settings Seed for Contact & Social Media
@@ -229,6 +254,10 @@ function getDb() {
       social_discord_enabled: '0',
       social_discord_url: ''
     };
+    // Note: WhatsApp Cloud API env-backed settings (WHATSAPP_NOTIFICATIONS_ENABLED,
+    // WHATSAPP_DEFAULT_COUNTRY_CODE, WHATSAPP_TEMPLATE_*) are intentionally NOT
+    // pre-seeded here so backend environment variables take effect on fresh deploys
+    // unless explicitly overridden in the Admin Panel.
 
     const insertSetting = dbInstance.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
     for (const [key, val] of Object.entries(defaultSettings)) {

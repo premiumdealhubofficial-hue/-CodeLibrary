@@ -304,6 +304,15 @@ function applySettingsToDOM(settings) {
       link.href = waUrl;
     });
 
+    // Keep floating WhatsApp support button tooltip synced with active number
+    const floatingWaBtn = document.getElementById('floating-whatsapp-btn');
+    if (floatingWaBtn) {
+      const displayNum = contact.whatsapp || '+91 7808202338';
+      floatingWaBtn.href = waUrl;
+      floatingWaBtn.title = `Need Help? Chat with CodeLibrary on WhatsApp (${displayNum})`;
+      floatingWaBtn.setAttribute('aria-label', `Need Help? Chat with CodeLibrary on WhatsApp (${displayNum})`);
+    }
+
     // Update Contact section elements
     const waEl = document.getElementById('contact-info-whatsapp');
     if (waEl) {

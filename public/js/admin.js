@@ -313,6 +313,7 @@ const switchSection = (sectionId) => {
     coupons: 'Discount & Coupon Codes',
     contacts: 'Support Messages',
     audit: 'Security Audit Log',
+    whatsapp: 'WhatsApp Cloud API Integration',
     settings: 'Admin Settings & Security'
   };
   
@@ -339,6 +340,7 @@ const loadSectionData = (sectionId) => {
     case 'coupons': loadCoupons(); break;
     case 'contacts': loadContacts(); break;
     case 'audit': loadAuditLogs(); break;
+    case 'whatsapp': loadWhatsAppSection(); break;
     case 'settings': loadSettings(); break;
   }
 };
@@ -1360,6 +1362,270 @@ const renderAuditTable = (logs) => {
   `).join('');
 };
 
+// ===================================================
+// WhatsApp Cloud API Admin Controller
+// ===================================================
+const setEnvBadge = (id, configured, labelOk = 'Configured', labelMissing = 'Missing') => {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.className = configured ? 'badge success' : 'badge warning';
+  el.innerText = configured ? labelOk : labelMissing;
+};
+
+const showInlineAlert = (el, message, isSuccess) => {
+  if (!el) return;
+  el.style.display = 'block';
+  el.style.background = isSuccess ? 'rgba(16, 185, 129, 0.15)' : 'rgba(239, 68, 68, 0.15)';
+  el.style.border = isSuccess ? '1px solid #10b981' : '1px solid #ef4444';
+  el.style.color = isSuccess ? '#10b981' : '#ef4444';
+  el.textContent = message;
+};
+
+const loadWhatsAppSection = async () => {
+  await Promise.all([loadWhatsAppSettings(), loadWhatsAppLogs()]);
+};
+
+const applyWhatsAppConfigToUI = (cfg) => {
+  if (!cfg) return;
+
+  const statusEl = document.getElementById('wa-stat-status');
+  if (statusEl) {
+    if (cfg.is_api_ready && cfg.notifications_enabled) {
+      statusEl.innerText = 'Active';
+      statusEl.style.color = '#10b981';
+    } else if (cfg.is_api_ready) {
+      statusEl.innerText = 'Ready (Paused)';
+      statusEl.style.color = '#f59e0b';
+    } else {
+      statusEl.innerText = 'Setup Needed';
+      statusEl.style.color = '#ef4444';
+    }
+  }
+
+  if (cfg.stats) {
+    const sentEl = document.getElementById('wa-stat-sent');
+    const delivEl = document.getElementById('wa-stat-delivered');
+    const failEl = document.getElementById('wa-stat-failed');
+    if (sentEl) sentEl.innerText = cfg.stats.sent || 0;
+    if (delivEl) delivEl.innerText = (cfg.stats.delivered || 0) + (cfg.stats.read || 0);
+    if (failEl) failEl.innerText = cfg.stats.failed || 0;
+  }
+
+  setEnvBadge('wa-env-token-badge', cfg.access_token_configured, 'Configured (env)', 'Not Set');
+  setEnvBadge('wa-env-appsecret-badge', cfg.app_secret_configured, 'Configured (env)', 'Not Set');
+  setEnvBadge('wa-env-verify-badge', cfg.webhook_verify_token_configured, 'Configured (env)', 'Not Set');
+  setEnvBadge('wa-env-rzp-badge', cfg.razorpay_webhook_configured, 'Configured', 'Not Set');
+
+  const webhookUrlEl = document.getElementById('wa-webhook-url');
+  if (webhookUrlEl && cfg.webhook_url) webhookUrlEl.innerText = cfg.webhook_url;
+
+  const setVal = (id, val) => { const el = document.getElementById(id); if (el) el.value = val || ''; };
+  const setChk = (id, val) => { const el = document.getElementById(id); if (el) el.checked = Boolean(val); };
+
+  setVal('wa-phone-number-id', cfg.phone_number_id);
+  const srcEl = document.getElementById('wa-phone-id-source');
+  if (srcEl) {
+    srcEl.innerText = cfg.phone_number_id_source && cfg.phone_number_id_source !== 'none'
+      ? `(source: ${cfg.phone_number_id_source})`
+      : '(not configured)';
+  }
+  setVal('wa-business-account-id', cfg.business_account_id);
+  setVal('wa-admin-phone', cfg.admin_phone);
+  setVal('wa-country-code', cfg.default_country_code || '91');
+  setChk('wa-notifications-enabled', cfg.notifications_enabled);
+  setChk('wa-customer-confirm-enabled', cfg.customer_confirm_enabled);
+  setChk('wa-ebook-delivery-enabled', cfg.ebook_delivery_enabled);
+  setChk('wa-admin-notify-enabled', cfg.admin_notify_enabled);
+  setVal('wa-template-language', cfg.template_language || 'en');
+  setVal('wa-template-order-confirm', cfg.template_order_confirm);
+  setVal('wa-template-ebook-delivery', cfg.template_ebook_delivery);
+  setVal('wa-template-admin-order', cfg.template_admin_order);
+  setVal('wa-template-test', cfg.template_test || 'hello_world');
+
+  // Pre-fill test fields only if empty
+  const testPhoneEl = document.getElementById('wa-test-phone');
+  if (testPhoneEl && !testPhoneEl.value && cfg.admin_phone_normalized) {
+    testPhoneEl.value = cfg.admin_phone_normalized;
+  }
+  const testTplEl = document.getElementById('wa-test-template-name');
+  if (testTplEl && !testTplEl.value) {
+    testTplEl.value = cfg.template_test || 'hello_world';
+  }
+  const testLangEl = document.getElementById('wa-test-template-lang');
+  if (testLangEl && !testLangEl.value) {
+    testLangEl.value = (testTplEl?.value === 'hello_world') ? 'en_US' : (cfg.template_language || 'en');
+  }
+};
+
+const loadWhatsAppSettings = async () => {
+  try {
+    const res = await adminApi('/api/admin/settings/whatsapp');
+    if (res && res.config) {
+      applyWhatsAppConfigToUI(res.config);
+    }
+  } catch (err) {
+    console.error('Failed to load WhatsApp settings:', err);
+    showAdminToast(err.message || 'Failed to load WhatsApp settings', 'error');
+  }
+};
+
+const handleWhatsAppSettingsSubmit = async (e) => {
+  if (e) e.preventDefault();
+  const alertEl = document.getElementById('wa-settings-alert');
+  const saveBtn = document.getElementById('btn-wa-save-settings');
+
+  const payload = {
+    whatsapp_phone_number_id: document.getElementById('wa-phone-number-id')?.value.trim() || '',
+    whatsapp_business_account_id: document.getElementById('wa-business-account-id')?.value.trim() || '',
+    whatsapp_admin_phone: document.getElementById('wa-admin-phone')?.value.trim() || '',
+    whatsapp_default_country_code: document.getElementById('wa-country-code')?.value.trim() || '91',
+    whatsapp_notifications_enabled: Boolean(document.getElementById('wa-notifications-enabled')?.checked),
+    whatsapp_customer_confirm_enabled: Boolean(document.getElementById('wa-customer-confirm-enabled')?.checked),
+    whatsapp_ebook_delivery_enabled: Boolean(document.getElementById('wa-ebook-delivery-enabled')?.checked),
+    whatsapp_admin_notify_enabled: Boolean(document.getElementById('wa-admin-notify-enabled')?.checked),
+    whatsapp_template_language: document.getElementById('wa-template-language')?.value.trim() || 'en',
+    whatsapp_template_order_confirm: document.getElementById('wa-template-order-confirm')?.value.trim() || '',
+    whatsapp_template_ebook_delivery: document.getElementById('wa-template-ebook-delivery')?.value.trim() || '',
+    whatsapp_template_admin_order: document.getElementById('wa-template-admin-order')?.value.trim() || '',
+    whatsapp_template_test: document.getElementById('wa-template-test')?.value.trim() || 'hello_world'
+  };
+
+  try {
+    if (saveBtn) { saveBtn.disabled = true; saveBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Saving...'; }
+    const res = await adminApi('/api/admin/settings/whatsapp', {
+      method: 'PUT',
+      body: payload
+    });
+    if (res && res.config) applyWhatsAppConfigToUI(res.config);
+    showInlineAlert(alertEl, res.message || 'WhatsApp settings saved.', true);
+    showAdminToast('WhatsApp settings saved successfully', 'success');
+  } catch (err) {
+    showInlineAlert(alertEl, err.message || 'Failed to save WhatsApp settings', false);
+    showAdminToast(err.message || 'Failed to save WhatsApp settings', 'error');
+  } finally {
+    if (saveBtn) { saveBtn.disabled = false; saveBtn.innerHTML = '<i class="fas fa-save"></i> Save WhatsApp Settings'; }
+  }
+};
+
+const handleWhatsAppTestSubmit = async (e) => {
+  if (e) e.preventDefault();
+  const resultEl = document.getElementById('wa-test-result');
+  const sendBtn = document.getElementById('btn-wa-send-test');
+
+  const payload = {
+    recipient_phone: document.getElementById('wa-test-phone')?.value.trim() || '',
+    mode: document.getElementById('wa-test-mode')?.value || 'template',
+    template_name: document.getElementById('wa-test-template-name')?.value.trim() || undefined,
+    language_code: document.getElementById('wa-test-template-lang')?.value.trim() || undefined,
+    message: document.getElementById('wa-test-message')?.value.trim() || undefined
+  };
+
+  if (!payload.recipient_phone) {
+    showInlineAlert(resultEl, 'Please enter a recipient WhatsApp number.', false);
+    return;
+  }
+
+  try {
+    if (sendBtn) { sendBtn.disabled = true; sendBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Sending...'; }
+    const res = await adminApi('/api/admin/whatsapp/test', {
+      method: 'POST',
+      body: payload
+    });
+    showInlineAlert(resultEl, `Accepted by Meta Cloud API. Message ID: ${res.wa_message_id || '-'}`, true);
+    showAdminToast('Test WhatsApp message sent!', 'success');
+    loadWhatsAppLogs();
+  } catch (err) {
+    showInlineAlert(resultEl, err.message || 'Failed to send test WhatsApp message.', false);
+    showAdminToast(err.message || 'Test message failed', 'error');
+    loadWhatsAppLogs();
+  } finally {
+    if (sendBtn) { sendBtn.disabled = false; sendBtn.innerHTML = '<i class="fab fa-whatsapp"></i> Send Test Message'; }
+  }
+};
+
+const getWaStatusBadgeClass = (status) => {
+  switch (status) {
+    case 'delivered':
+    case 'read': return 'success';
+    case 'sent': return 'info';
+    case 'failed': return 'danger';
+    case 'skipped':
+    case 'pending':
+    case 'sending': return 'warning';
+    default: return '';
+  }
+};
+
+const loadWhatsAppLogs = async () => {
+  const tbody = document.querySelector('#wa-logs-table tbody');
+  if (!tbody) return;
+  const status = document.getElementById('wa-logs-filter-status')?.value || '';
+  const type = document.getElementById('wa-logs-filter-type')?.value || '';
+  const qs = new URLSearchParams();
+  if (status) qs.set('status', status);
+  if (type) qs.set('type', type);
+  qs.set('limit', '50');
+
+  try {
+    const res = await adminApi(`/api/admin/whatsapp/logs?${qs.toString()}`);
+    if (res && res.stats) {
+      const sentEl = document.getElementById('wa-stat-sent');
+      const delivEl = document.getElementById('wa-stat-delivered');
+      const failEl = document.getElementById('wa-stat-failed');
+      if (sentEl) sentEl.innerText = res.stats.sent || 0;
+      if (delivEl) delivEl.innerText = (res.stats.delivered || 0) + (res.stats.read || 0);
+      if (failEl) failEl.innerText = res.stats.failed || 0;
+    }
+
+    const logs = (res && res.logs) || [];
+    if (logs.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="9" class="text-center text-secondary">No WhatsApp delivery logs yet.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = logs.map(l => {
+      const shortOrder = l.order_id ? escapeHtml(l.order_id.substring(0, 8).toUpperCase()) : '-';
+      const detailText = l.status === 'failed' || l.status === 'skipped'
+        ? `${l.error_code ? `[${escapeHtml(l.error_code)}] ` : ''}${escapeHtml(l.error_message || '')}`
+        : (l.wa_message_id ? `ID: ${escapeHtml(l.wa_message_id.substring(0, 20))}...` : '-');
+      const canRetry = l.status === 'failed' && Boolean(l.order_id);
+      return `
+        <tr>
+          <td>${formatDate(l.created_at)}</td>
+          <td><span class="code-tag">${shortOrder}</span></td>
+          <td>${escapeHtml(l.recipient_phone || '-')}</td>
+          <td>${escapeHtml(l.message_type)}</td>
+          <td><small>${escapeHtml(l.template_name || 'text')}</small></td>
+          <td><span class="badge ${getWaStatusBadgeClass(l.status)}">${escapeHtml(l.status)}</span></td>
+          <td>${l.attempts || 0}/${l.max_attempts || 3}</td>
+          <td style="max-width: 260px; word-break: break-word;"><small>${detailText}</small></td>
+          <td>
+            ${canRetry
+              ? `<button type="button" class="btn btn-sm btn-outline" onclick="retryWhatsAppLog('${escapeHtml(l.id)}', this)"><i class="fas fa-redo"></i> Retry</button>`
+              : '-'}
+          </td>
+        </tr>
+      `;
+    }).join('');
+  } catch (err) {
+    console.error('Failed to load WhatsApp logs:', err);
+    tbody.innerHTML = '<tr><td colspan="9" class="text-center text-danger">Failed to load WhatsApp delivery logs.</td></tr>';
+  }
+};
+
+window.retryWhatsAppLog = async (logId, btnEl) => {
+  if (!logId) return;
+  try {
+    if (btnEl) { btnEl.disabled = true; btnEl.innerHTML = '<i class="fas fa-spinner fa-spin"></i>'; }
+    await adminApi(`/api/admin/whatsapp/logs/${encodeURIComponent(logId)}/retry`, { method: 'POST' });
+    showAdminToast('WhatsApp notification retried successfully!', 'success');
+    loadWhatsAppLogs();
+  } catch (err) {
+    showAdminToast(err.message || 'Retry failed', 'error');
+    loadWhatsAppLogs();
+  }
+};
+
 // Settings & 2FA
 const loadSettings = async () => {
   if (adminState.admin) {
@@ -1538,6 +1804,19 @@ document.getElementById('btn-toggle-recovery')?.addEventListener('click', () => 
 });
 document.getElementById('admin-logout')?.addEventListener('click', handleLogout);
 document.getElementById('contact-settings-form')?.addEventListener('submit', handleContactSettingsSubmit);
+document.getElementById('wa-settings-form')?.addEventListener('submit', handleWhatsAppSettingsSubmit);
+document.getElementById('wa-test-form')?.addEventListener('submit', handleWhatsAppTestSubmit);
+document.getElementById('btn-wa-refresh-all')?.addEventListener('click', loadWhatsAppSection);
+document.getElementById('btn-wa-reload-logs')?.addEventListener('click', loadWhatsAppLogs);
+document.getElementById('wa-logs-filter-status')?.addEventListener('change', loadWhatsAppLogs);
+document.getElementById('wa-logs-filter-type')?.addEventListener('change', loadWhatsAppLogs);
+document.getElementById('wa-test-mode')?.addEventListener('change', (e) => {
+  const isText = e.target.value === 'text';
+  const tplWrap = document.getElementById('wa-test-template-wrap');
+  const txtWrap = document.getElementById('wa-test-text-wrap');
+  if (tplWrap) tplWrap.style.display = isText ? 'none' : 'block';
+  if (txtWrap) txtWrap.style.display = isText ? 'block' : 'none';
+});
 
 document.querySelectorAll('#sidebar-nav a').forEach(link => {
   link.addEventListener('click', (e) => {

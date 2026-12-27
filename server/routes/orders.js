@@ -1,8 +1,18 @@
 const express = require('express');
 const router = express.Router();
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const { getDb } = require('../db/schema');
 const config = require('../utils/config');
+const { resolveOrderProducts } = require('../utils/orderFulfillment');
+
+function timingSafeTokenEqual(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string') return false;
+  const a = Buffer.from(provided.trim(), 'utf-8');
+  const b = Buffer.from(expected.trim(), 'utf-8');
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
 
 // Helper to check admin authentication from cookie
 function isAdmin(req) {
@@ -27,8 +37,8 @@ router.get('/:id/invoice', (req, res) => {
     return res.status(404).send('<h2>Order Not Found</h2><p>The requested order does not exist.</p>');
   }
 
-  // Authorize by download token or admin session
-  const tokenValid = token && order.download_token && token.trim() === order.download_token.trim();
+  // Authorize by download token (constant-time comparison) or admin session
+  const tokenValid = Boolean(token && order.download_token && timingSafeTokenEqual(String(token), String(order.download_token)));
   const adminAuthorized = isAdmin(req);
 
   if (!tokenValid && !adminAuthorized) {
@@ -68,6 +78,9 @@ router.get('/:id/invoice', (req, res) => {
   const subtotalRupees = ((order.original_amount || order.amount) / 100).toFixed(2);
   const discountRupees = ((order.discount_amount || 0) / 100).toFixed(2);
   const totalRupees = (order.amount / 100).toFixed(2);
+
+  // Resolve digital access links strictly for authorized paid orders (hidden on print)
+  const accessProducts = resolveOrderProducts(db, order, { grantAccess: false });
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -252,7 +265,46 @@ router.get('/:id/invoice', (req, res) => {
     @media print {
       body { background: #fff; padding: 0; }
       .invoice-wrapper { box-shadow: none; border: none; padding: 0; }
-      .actions-bar { display: none !important; }
+      .actions-bar, .digital-access-box { display: none !important; }
+    }
+    .digital-access-box {
+      margin-top: 2rem;
+      padding: 1.25rem;
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      border-radius: 10px;
+    }
+    .digital-access-box h4 {
+      font-size: 0.9rem;
+      color: #1e40af;
+      margin-bottom: 0.75rem;
+    }
+    .access-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 0.6rem 0.75rem;
+      background: #ffffff;
+      border: 1px solid #dbeafe;
+      border-radius: 8px;
+      margin-bottom: 0.5rem;
+      flex-wrap: wrap;
+    }
+    .access-links { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+    .btn-sm-access {
+      font-size: 0.8rem;
+      padding: 0.35rem 0.75rem;
+      border-radius: 6px;
+      text-decoration: none;
+      font-weight: 600;
+      background: var(--primary);
+      color: #fff;
+    }
+    .btn-sm-access.outline {
+      background: #fff;
+      color: var(--primary);
+      border: 1px solid var(--primary);
     }
   </style>
 </head>
@@ -330,6 +382,24 @@ router.get('/:id/invoice', (req, res) => {
         </div>
       </div>
     </div>
+
+    ${accessProducts.length > 0 ? `
+      <div class="digital-access-box">
+        <h4>Your Purchased eBook Access Links</h4>
+        ${accessProducts.map(prod => {
+          const driveHref = prod.google_drive_url && prod.google_drive_url.startsWith('https://') ? prod.google_drive_url : '';
+          return `
+            <div class="access-item">
+              <span><strong>${escapeHtml(prod.title || 'eBook')}</strong></span>
+              <span class="access-links">
+                ${driveHref ? `<a href="${escapeHtml(driveHref)}" target="_blank" rel="noopener noreferrer" class="btn-sm-access">Open Google Drive</a>` : ''}
+                <a href="${escapeHtml(prod.download_url)}" target="_blank" rel="noopener noreferrer" class="btn-sm-access ${driveHref ? 'outline' : ''}">Download PDF</a>
+              </span>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    ` : ''}
 
     <div class="invoice-footer">
       <p>Thank you for learning with CodeLibrary! We wish you happy coding and success in your tech career.</p>

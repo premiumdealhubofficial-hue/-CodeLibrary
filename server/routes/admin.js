@@ -11,8 +11,17 @@ const { v4: uuidv4 } = require('uuid');
 const { getDb } = require('../db/schema');
 const config = require('../utils/config');
 const { authenticateAdmin } = require('../middleware/auth');
-const { adminLoginLimiter } = require('../middleware/rateLimiter');
+const { adminLoginLimiter, whatsappTestLimiter } = require('../middleware/rateLimiter');
 const { createDatabaseBackup, listBackups, BACKUP_DIR } = require('../utils/backup');
+const { resolveOrderProducts } = require('../utils/orderFulfillment');
+const {
+  getSafeAdminConfigView,
+  normalizeWhatsAppPhone,
+  sendTestMessage,
+  retryFailedOrderMessage,
+  getDeliveryStats,
+  redactSecrets
+} = require('../utils/whatsapp');
 
 // Helper to save base64 cover image to public/uploads/covers/
 function saveBase64CoverImage(dataUrl, bookId) {
@@ -1596,6 +1605,304 @@ router.put('/settings/payment', (req, res) => {
   } catch (err) {
     console.error('Update payment settings error:', err);
     res.status(500).json({ error: 'Failed to update payment settings: ' + err.message });
+  }
+});
+
+// ===================================================
+// WhatsApp Cloud API Settings & Delivery Logs (Admin Only)
+// Secrets (WHATSAPP_ACCESS_TOKEN, WHATSAPP_APP_SECRET,
+// WHATSAPP_WEBHOOK_VERIFY_TOKEN) remain strictly in env vars.
+// ===================================================
+router.get('/settings/whatsapp', (req, res) => {
+  const db = getDb();
+  try {
+    res.json({
+      success: true,
+      config: getSafeAdminConfigView(db)
+    });
+  } catch (err) {
+    console.error('Fetch WhatsApp settings error:', redactSecrets(err.message));
+    res.status(500).json({ error: 'Failed to fetch WhatsApp settings' });
+  }
+});
+
+router.put('/settings/whatsapp', (req, res) => {
+  const db = getDb();
+  const payload = req.body || {};
+
+  // Strictly refuse storing raw access tokens in the database
+  if (payload.access_token || payload.whatsapp_access_token) {
+    return res.status(400).json({
+      error: 'For security, WhatsApp Access Tokens must be set via the WHATSAPP_ACCESS_TOKEN backend environment variable and cannot be stored in the database.'
+    });
+  }
+
+  const allowedStringKeys = [
+    'whatsapp_phone_number_id',
+    'whatsapp_business_account_id',
+    'whatsapp_admin_phone',
+    'whatsapp_default_country_code',
+    'whatsapp_template_language',
+    'whatsapp_template_order_confirm',
+    'whatsapp_template_ebook_delivery',
+    'whatsapp_template_admin_order',
+    'whatsapp_template_test'
+  ];
+
+  const allowedBoolKeys = [
+    'whatsapp_notifications_enabled',
+    'whatsapp_customer_confirm_enabled',
+    'whatsapp_ebook_delivery_enabled',
+    'whatsapp_admin_notify_enabled'
+  ];
+
+  // Validate Phone Number ID (digits only if provided)
+  if (payload.whatsapp_phone_number_id !== undefined) {
+    const pid = String(payload.whatsapp_phone_number_id || '').trim();
+    if (pid && !/^\d{5,25}$/.test(pid)) {
+      return res.status(400).json({ error: 'WhatsApp Business Phone Number ID must contain digits only (5–25 digits).' });
+    }
+  }
+
+  // Validate Business Account ID (digits only if provided)
+  if (payload.whatsapp_business_account_id !== undefined) {
+    const waba = String(payload.whatsapp_business_account_id || '').trim();
+    if (waba && !/^\d{5,25}$/.test(waba)) {
+      return res.status(400).json({ error: 'WhatsApp Business Account ID must contain digits only (5–25 digits).' });
+    }
+  }
+
+  // Validate Default Country Code
+  if (payload.whatsapp_default_country_code !== undefined) {
+    const cc = String(payload.whatsapp_default_country_code || '').replace(/\D/g, '');
+    if (cc && (cc.length < 1 || cc.length > 4)) {
+      return res.status(400).json({ error: 'Default country code must be 1 to 4 digits (e.g. 91).' });
+    }
+  }
+
+  // Validate Admin Notification Phone
+  if (payload.whatsapp_admin_phone !== undefined) {
+    const rawAdmin = String(payload.whatsapp_admin_phone || '').trim();
+    const cc = String(payload.whatsapp_default_country_code || '91').replace(/\D/g, '') || '91';
+    if (rawAdmin && !normalizeWhatsAppPhone(rawAdmin, cc)) {
+      return res.status(400).json({ error: 'Please enter a valid Admin WhatsApp Phone Number (include country code or 10-digit mobile).' });
+    }
+  }
+
+  // Validate template names (Meta allows lowercase letters, numbers, underscores)
+  const templateKeys = [
+    'whatsapp_template_order_confirm',
+    'whatsapp_template_ebook_delivery',
+    'whatsapp_template_admin_order',
+    'whatsapp_template_test'
+  ];
+  for (const tk of templateKeys) {
+    if (payload[tk] !== undefined) {
+      const val = String(payload[tk] || '').trim();
+      if (val && !/^[a-z0-9_]{1,512}$/.test(val)) {
+        return res.status(400).json({
+          error: `Invalid template name for ${tk}. Meta template names use lowercase letters, numbers, and underscores only.`
+        });
+      }
+    }
+  }
+
+  if (payload.whatsapp_template_language !== undefined) {
+    const lang = String(payload.whatsapp_template_language || '').trim();
+    if (lang && !/^[a-z]{2}(_[A-Z]{2})?$/.test(lang)) {
+      return res.status(400).json({ error: 'Template language must be a valid Meta locale code (e.g. en, en_US, hi).' });
+    }
+  }
+
+  try {
+    const upsertStmt = db.prepare(`
+      INSERT INTO settings (key, value, updated_at)
+      VALUES (?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+    `);
+
+    const updatedKeys = [];
+    for (const key of allowedStringKeys) {
+      if (payload[key] !== undefined) {
+        const cleanVal = key === 'whatsapp_default_country_code'
+          ? String(payload[key] || '').replace(/\D/g, '')
+          : String(payload[key] || '').trim();
+        upsertStmt.run(key, cleanVal);
+        updatedKeys.push(key);
+      }
+    }
+
+    for (const key of allowedBoolKeys) {
+      if (payload[key] !== undefined) {
+        const isTrue = payload[key] === true || payload[key] === 1 || payload[key] === '1' || payload[key] === 'true';
+        upsertStmt.run(key, isTrue ? '1' : '0');
+        updatedKeys.push(key);
+      }
+    }
+
+    logAudit(db, req.admin.id, 'UPDATE_WHATSAPP_SETTINGS', 'SETTINGS', 'whatsapp_cloud_api', { updated_keys: updatedKeys }, req.ip);
+
+    res.json({
+      success: true,
+      message: 'WhatsApp Cloud API settings saved successfully.',
+      config: getSafeAdminConfigView(db)
+    });
+  } catch (err) {
+    console.error('Update WhatsApp settings error:', redactSecrets(err.message));
+    res.status(500).json({ error: 'Failed to update WhatsApp settings' });
+  }
+});
+
+router.post('/whatsapp/test', whatsappTestLimiter, async (req, res) => {
+  const db = getDb();
+  const { recipient_phone, mode, template_name, language_code, message } = req.body || {};
+  const rawPhone = String(recipient_phone || '').trim();
+
+  if (!rawPhone) {
+    return res.status(400).json({ success: false, error: 'Please enter a recipient WhatsApp phone number.' });
+  }
+
+  try {
+    const result = await sendTestMessage(db, {
+      recipientPhone: rawPhone,
+      mode: mode === 'text' ? 'text' : 'template',
+      templateName: template_name ? String(template_name).trim() : undefined,
+      languageCode: language_code ? String(language_code).trim() : undefined,
+      message: message ? String(message).trim() : undefined
+    });
+
+    logAudit(db, req.admin.id, 'WHATSAPP_TEST_MESSAGE', 'WHATSAPP', result.logId || '', {
+      mode: mode === 'text' ? 'text' : 'template',
+      sent: Boolean(result.sent),
+      error_code: result.errorCode || null
+    }, req.ip);
+
+    if (result.sent) {
+      return res.json({
+        success: true,
+        message: 'Test WhatsApp message accepted by Meta Cloud API.',
+        wa_message_id: result.waMessageId,
+        log_id: result.logId,
+        attempts: result.attempts
+      });
+    }
+
+    return res.status(result.errorCode === 'INVALID_PHONE' ? 400 : 502).json({
+      success: false,
+      error: result.errorMessage || 'Failed to send test WhatsApp message.',
+      error_code: result.errorCode || 'FAILED',
+      log_id: result.logId
+    });
+  } catch (err) {
+    console.error('WhatsApp test message error:', redactSecrets(err.message));
+    res.status(500).json({ success: false, error: 'Internal error sending test WhatsApp message.' });
+  }
+});
+
+router.get('/whatsapp/logs', (req, res) => {
+  const db = getDb();
+  try {
+    const statusFilter = String(req.query.status || '').trim().toLowerCase();
+    const typeFilter = String(req.query.type || '').trim().toLowerCase();
+    const orderFilter = String(req.query.order_id || '').trim();
+    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
+    const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+
+    const conditions = [];
+    const params = [];
+
+    if (statusFilter && ['pending', 'sending', 'sent', 'delivered', 'read', 'failed', 'skipped'].includes(statusFilter)) {
+      conditions.push('status = ?');
+      params.push(statusFilter);
+    }
+    if (typeFilter && ['order_confirmation', 'ebook_delivery', 'admin_new_order', 'test_message'].includes(typeFilter)) {
+      conditions.push('message_type = ?');
+      params.push(typeFilter);
+    }
+    if (orderFilter) {
+      conditions.push('order_id LIKE ?');
+      params.push(`%${orderFilter}%`);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const logs = db.prepare(`
+      SELECT id, idempotency_key, order_id, recipient_phone, recipient_type, message_type,
+             template_name, language_code, wa_message_id, status, attempts, max_attempts,
+             error_code, error_message, metadata_json, created_at, updated_at, sent_at
+      FROM whatsapp_message_logs
+      ${whereClause}
+      ORDER BY created_at DESC
+      LIMIT ? OFFSET ?
+    `).all(...params, limit, offset);
+
+    const totalRow = db.prepare(`SELECT COUNT(*) as count FROM whatsapp_message_logs ${whereClause}`).get(...params);
+
+    res.json({
+      success: true,
+      logs: logs.map(l => {
+        let metadata = {};
+        try { metadata = l.metadata_json ? JSON.parse(l.metadata_json) : {}; } catch (e) {}
+        return {
+          ...l,
+          metadata,
+          error_message: redactSecrets(l.error_message || '')
+        };
+      }),
+      total: totalRow ? totalRow.count : logs.length,
+      stats: getDeliveryStats(db)
+    });
+  } catch (err) {
+    console.error('Fetch WhatsApp logs error:', redactSecrets(err.message));
+    res.status(500).json({ error: 'Failed to load WhatsApp message logs' });
+  }
+});
+
+router.post('/whatsapp/logs/:id/retry', async (req, res) => {
+  const db = getDb();
+  const logId = String(req.params.id || '').trim();
+
+  try {
+    const logRow = db.prepare('SELECT * FROM whatsapp_message_logs WHERE id = ?').get(logId);
+    if (!logRow) {
+      return res.status(404).json({ success: false, error: 'Message log not found' });
+    }
+    if (logRow.status !== 'failed') {
+      return res.status(400).json({ success: false, error: 'Only failed notifications can be retried.' });
+    }
+    if (!logRow.order_id) {
+      return res.status(400).json({ success: false, error: 'Test messages cannot be retried here. Send a new test message.' });
+    }
+
+    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(logRow.order_id);
+    if (!order || order.status !== 'paid') {
+      return res.status(400).json({ success: false, error: 'Order is not verified as paid.' });
+    }
+
+    const purchasedProducts = resolveOrderProducts(db, order, { grantAccess: false });
+    const result = await retryFailedOrderMessage(db, logRow, purchasedProducts);
+
+    logAudit(db, req.admin.id, 'WHATSAPP_RETRY_MESSAGE', 'WHATSAPP', logId, {
+      order_id: logRow.order_id,
+      message_type: logRow.message_type,
+      sent: Boolean(result.sent)
+    }, req.ip);
+
+    if (result.sent) {
+      return res.json({
+        success: true,
+        message: 'Notification retried and accepted by Meta Cloud API.',
+        wa_message_id: result.waMessageId
+      });
+    }
+
+    return res.status(502).json({
+      success: false,
+      error: result.errorMessage || 'Retry failed.',
+      error_code: result.errorCode
+    });
+  } catch (err) {
+    console.error('Retry WhatsApp log error:', redactSecrets(err.message));
+    res.status(500).json({ success: false, error: 'Internal error retrying WhatsApp message.' });
   }
 });
 
